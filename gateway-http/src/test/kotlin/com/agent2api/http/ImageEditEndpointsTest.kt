@@ -223,7 +223,7 @@ class ImageEditEndpointsTest {
         }.status
 
         assertEquals(HttpStatusCode.BadRequest, status("""{"model":"gpt-test","prompt":"猫","images":[]}"""))
-        assertEquals(HttpStatusCode.BadRequest, status("""{"prompt":"猫","images":[{"image_url":"${dataUrl()}"}]}"""))
+        assertEquals(HttpStatusCode.BadRequest, status("""{"model":123,"prompt":"猫","images":[{"image_url":"${dataUrl()}"}]}"""))
         assertEquals(HttpStatusCode.BadRequest, status("""{"model":"gpt-test","prompt":"猫","images":[{"file_id":"x"}]}"""))
     }
 
@@ -254,6 +254,38 @@ class ImageEditEndpointsTest {
 
         assertEquals(HttpStatusCode.BadRequest, response.status)
         assertTrue(response.bodyAsText().contains("图片编辑请使用 multipart/form-data"))
+    }
+
+    // ── 缺省 model 的自动挑选（对齐源 api/images.rs::resolve_model） ──
+
+    @Test
+    fun omittedModelIsAutoSelectedForEdits() = testApplication {
+        val provider = FakeProvider()
+        application { gatewayModule(testDeps(provider = provider), ServerConfig()) }
+
+        val response = client.post("/v1/images/edits") {
+            contentType(ContentType.Application.Json)
+            header("x-api-key", "sk-test")
+            setBody("""{"prompt":"把背景换成蓝色","images":[{"image_url":"${dataUrl()}"}]}""")
+        }
+
+        assertEquals(HttpStatusCode.OK, response.status)
+        assertEquals("gpt-test", (provider.lastImageEditPayload!!["model"] as JsonPrimitive).content)
+    }
+
+    @Test
+    fun returns503WhenNoEditingCapableModelExists() = testApplication {
+        val provider = FakeProvider().apply { imageEditingSupported = false }
+        application { gatewayModule(testDeps(provider = provider), ServerConfig()) }
+
+        val response = client.post("/v1/images/edits") {
+            contentType(ContentType.Application.Json)
+            header("x-api-key", "sk-test")
+            setBody("""{"prompt":"猫","images":[{"image_url":"${dataUrl()}"}]}""")
+        }
+
+        assertEquals(HttpStatusCode.ServiceUnavailable, response.status)
+        assertTrue(response.bodyAsText().contains("没有可用的图片编辑模型"))
     }
 
     // ───────────────────────── 帮助方法 ─────────────────────────

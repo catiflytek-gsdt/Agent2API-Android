@@ -31,7 +31,7 @@ import kotlinx.serialization.json.Json
  * - `application/json`：`images[].image_url`，只接受 `data:image/...;base64` 内联图。
  *
  * - 外链参考图（无凭证的 http/https）由 [SafeImageDownloader] 安全下载回源后再归一成 data URL；
- * - 缺省 `model` 不自动挑模型（Android 模型绑定暂无能力标记），要求显式传 `model`。
+ * - 缺省 `model` 时按 [selectImageModel] 从模型目录里挑一个「适配器支持编辑」的模型。
  *
  * 与桌面版的差异：`file_id` 引用、`mask`/`input_fidelity` 与部分桌面专属字段不支持。
  */
@@ -52,12 +52,17 @@ class ImageEditEndpoints(private val deps: GatewayDeps, private val config: Serv
             requestId = call.resolveRequestId(deps)
             call.response.header(ServerConfig.REQUEST_ID_HEADER, requestId)
 
-            val payload = try {
+            var payload = try {
                 withTimeout(REFERENCE_READ_TIMEOUT_MILLIS) { validate(parseRequest(call)) }
             } catch (_: TimeoutCancellationException) {
                 throw GatewayError.badRequest("参考图读取超时，尚未发起图片编辑请求")
             }
-            val resolved = deps.catalogProvider.current().resolve(payload.str("model"))
+            val requested = payload.str("model").orEmpty()
+            val modelName = requested.ifEmpty {
+                selectImageModel(deps, ImageModelOperation.Edit, authContext.scopeModels)
+            }
+            if (modelName != requested) payload = payload.copyWith("model", JsonPrimitive(modelName))
+            val resolved = deps.catalogProvider.current().resolve(modelName)
             checkModelScope(resolved.model, authContext.scopeModels)?.let { throw it }
             model = resolved.model
 
@@ -155,8 +160,11 @@ class ImageEditEndpoints(private val deps: GatewayDeps, private val config: Serv
             ?: throw GatewayError.badRequest("prompt 必须是非空字符串")
         if (prompt.length > MAX_PROMPT_CHARS) throw GatewayError.badRequest("prompt 最多 $MAX_PROMPT_CHARS 个字符")
 
-        val normalizedModel = (payload["model"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
-        if (normalizedModel.isNullOrEmpty()) throw GatewayError.badRequest("model 必须是非空字符串")
+        val model = payload["model"]
+        if (model != null && model !is JsonNull && (model as? JsonPrimitive)?.isString != true) {
+            throw GatewayError.badRequest("model 必须是字符串")
+        }
+        val normalizedModel = (model as? JsonPrimitive)?.content?.trim().orEmpty()
 
         if (payload["mask"]?.let { it !is JsonNull } == true ||
             payload["input_fidelity"]?.let { it !is JsonNull } == true

@@ -11,7 +11,10 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.server.testing.testApplication
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -148,5 +151,77 @@ class EmbeddingsEndpointsTest {
         val active = cooldowns.active(now)
         assertEquals(1, active.size)
         assertEquals(1L, active.single().accountId)
+    }
+
+    // ── Ollama 嵌入入口：/api/embed 与 /api/embeddings ──
+
+    @Test
+    fun ollamaEmbedReturnsEmbeddingsArray() = testApplication {
+        application { gatewayModule(testDeps(), ServerConfig()) }
+        val response = client.post("/api/embed") {
+            contentType(ContentType.Application.Json)
+            header("x-api-key", "sk-test")
+            setBody("""{"model":"gpt-test","input":["a","b"]}""")
+        }
+        assertEquals(HttpStatusCode.OK, response.status)
+        val body = response.bodyAsText()
+        assertTrue(body.contains("\"embeddings\":[[0.1,0.2]]"))
+        assertTrue(body.contains("\"prompt_eval_count\":4"))
+        assertTrue(body.contains("\"model\":\"gpt-test\""))
+    }
+
+    @Test
+    fun ollamaLegacyEmbeddingsReturnsSingleVector() = testApplication {
+        application { gatewayModule(testDeps(), ServerConfig()) }
+        val response = client.post("/api/embeddings") {
+            contentType(ContentType.Application.Json)
+            header("x-api-key", "sk-test")
+            setBody("""{"model":"gpt-test","prompt":"hi"}""")
+        }
+        assertEquals(HttpStatusCode.OK, response.status)
+        val body = response.bodyAsText()
+        assertTrue(body.contains("\"embedding\":[0.1,0.2]"))
+        assertFalse(body.contains("\"embeddings\""))
+    }
+
+    @Test
+    fun ollamaEmbedOrdersVectorsByIndex() = testApplication {
+        val provider = FakeProvider()
+        provider.embeddingsResponse = Json.parseToJsonElement(
+            """{"object":"list","data":[{"index":1,"embedding":[3.0]},{"index":0,"embedding":[1.0]}],"usage":{"prompt_tokens":2,"total_tokens":2}}""",
+        ).jsonObject
+        application { gatewayModule(testDeps(provider = provider), ServerConfig()) }
+        val response = client.post("/api/embed") {
+            contentType(ContentType.Application.Json)
+            header("x-api-key", "sk-test")
+            setBody("""{"model":"gpt-test","input":["a","b"]}""")
+        }
+        assertEquals(HttpStatusCode.OK, response.status)
+        assertTrue(response.bodyAsText().contains("\"embeddings\":[[1.0],[3.0]]"))
+    }
+
+    @Test
+    fun ollamaEmbedValidatesInputAndModel() = testApplication {
+        application { gatewayModule(testDeps(), ServerConfig()) }
+        suspend fun status(path: String, body: String): HttpStatusCode = client.post(path) {
+            contentType(ContentType.Application.Json)
+            header("x-api-key", "sk-test")
+            setBody(body)
+        }.status
+        assertEquals(HttpStatusCode.BadRequest, status("/api/embed", """{"model":"gpt-test"}"""))
+        assertEquals(HttpStatusCode.BadRequest, status("/api/embed", """{"model":"gpt-test","input":[]}"""))
+        assertEquals(HttpStatusCode.BadRequest, status("/api/embed", """{"input":"hi"}"""))
+        assertEquals(HttpStatusCode.BadRequest, status("/api/embeddings", """{"model":"gpt-test"}"""))
+        assertEquals(HttpStatusCode.BadRequest, status("/api/embeddings", """{"model":"gpt-test","prompt":""}"""))
+    }
+
+    @Test
+    fun ollamaEmbedRequiresApiKey() = testApplication {
+        application { gatewayModule(testDeps(), ServerConfig()) }
+        val response = client.post("/api/embed") {
+            contentType(ContentType.Application.Json)
+            setBody("""{"model":"gpt-test","input":"hi"}""")
+        }
+        assertEquals(HttpStatusCode.Unauthorized, response.status)
     }
 }

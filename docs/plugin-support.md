@@ -34,7 +34,7 @@
 
 > `protocol.convert.v1` 已实现（`WasmProtocolConverters`）：zcode / zcode-intl 的套餐池通道会把 chat 请求转成 Anthropic Messages 请求、再把 Anthropic SSE 转回 chat SSE。宿主用网关现有的 `AnthropicUpstream.requestBody` 与 `StreamDecoder` + `ChatStreamEncoder` 完成转换：`protocol.request` 转请求体（模型取插件传入的 wire model）、`protocol.open` / `push` / `close` 维护单次调用内的流句柄（输入分片 base64 ≤64 KiB、结果 ≤4 MiB、收尾必须空数据），上游 `event: error` 会转成 `proxy_error` 帧并以 `[DONE]` 收尾。当前仅支持 `anthropic → chat` 方向，其它协议返回 `unsupported`。
 
-> `verification.account.v1` / `verification.claim.v1` 已实现（`WasmVerificationLeases`）：插件用 `verification.lease.open`（`ttlMs`，上限 50 秒）、`check`（`requestId`）与 `close` 登记领取/实名验证租约，宿主只在单次插件调用内跟踪租约过期与关闭状态。安卓端没有桌面端那套领取验证审核通道与模型验证码池，`captcha.stats` / `captcha.push` 管理动作也不由宿主调度；`zcode` 的套餐池请求若被官方要求人机验证，会按插件自身的 `local_precondition` 提示走。
+> `verification.account.v1` / `verification.claim.v1` 已实现（`WasmVerificationLeases` + `PluginModelCaptcha` + `PluginZcodeClaim`）：插件用 `verification.lease.open`（`ttlMs`，上限 50 秒）、`check`（`requestId`）与 `close` 登记领取/实名验证租约，宿主只在单次插件调用内跟踪租约过期与关闭状态。安卓端没有桌面端那套 `/api/zcode/captcha` 管理接口和领取验证审核通道，改为在「账号」页给声明对应能力的插件账号（`zcode` / `zcode-intl`）提供两个入口：「验证码」（`ModelCaptchaDialog` → `PluginModelCaptcha`）读取 `captcha.stats` 展示验证码池，必要时联网 `claim.captcha-config` 获取官方阿里云滑块配置，滑块通过后 `captcha.push` 提交令牌，并可 `captcha.cancel` 清空；「领取」（`ClaimPlanDialog` → `PluginZcodeClaim`）用 `claim.preview` 列出每日签到套餐与领取状态，点「领取」后带当前账号的 `provider/accountId/configId` 绑定与验证码结果调用 `claim.claim`，`already_claimed` 视为此前已领取。插件侧手动领取走 `verification::supplied` 同步校验分支，因此桌面端的自动领取 / 等待式「领取验证」（`claim.verification.poll` / `claim.verification.complete` 常驻验证码池轮询）未移植。
 
 | 提供商 | 缺失能力数 | 缺少的能力 |
 | --- | --- | --- |
@@ -69,8 +69,8 @@
 | `doubaowork` | 2 | claim.doubao-tasks.v1<br>http.doubao-turn.v1 |
 | `monkeycode` | 0 | 可用（MonkeyCode 计算验证；托管任务仅放行协商） |
 | `monkeycode-intl` | 0 | 可用（MonkeyCode 计算验证；托管任务仅放行协商） |
-| `zcode` | 0 | 可用（套餐池通道：协议转换 + 领取验证租约） |
-| `zcode-intl` | 0 | 可用（套餐池通道：协议转换 + 领取验证租约） |
+| `zcode` | 0 | 可用（套餐池通道：协议转换 + 领取验证租约；账号页「领取」手动领套餐） |
+| `zcode-intl` | 0 | 可用（套餐池通道：协议转换 + 领取验证租约；账号页「领取」手动领套餐） |
 | `codar` | 0 | 可用（短信验证码登录 + alicom4 人机验证） |
 
 ## 桌面端专属能力（安卓无法真实提供）

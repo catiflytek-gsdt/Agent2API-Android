@@ -1,5 +1,11 @@
 package com.agent2api.http
 
+import com.agent2api.core.ModelBinding
+import com.agent2api.core.ModelCatalog
+import com.agent2api.provider.DefaultProviderRegistry
+import com.agent2api.provider.ProviderCategory
+import com.agent2api.provider.ProviderId
+import com.agent2api.provider.ProviderMetadata
 import com.agent2api.provider.UpstreamErrorClass
 import com.agent2api.provider.UpstreamException
 import io.ktor.client.request.header
@@ -204,5 +210,82 @@ class ImageGenerationEndpointsTest {
 
         assertEquals(HttpStatusCode.OK, response.status)
         assertEquals(listOf(1L, 2L), provider.imageGenerationAccounts)
+    }
+
+    // ── 缺省 model 的自动挑选（对齐源 api/images.rs::resolve_model） ──
+
+    @Test
+    fun selectsImageModelWhenModelOmitted() = testApplication {
+        val provider = FakeProvider()
+        application { gatewayModule(testDeps(provider = provider), ServerConfig()) }
+
+        val response = client.post("/v1/images/generations") {
+            contentType(ContentType.Application.Json)
+            header("x-api-key", "sk-test")
+            setBody("""{"prompt":"一只橘猫"}""")
+        }
+
+        assertEquals(HttpStatusCode.OK, response.status)
+        val payload = provider.lastImagePayload!!
+        assertEquals("gpt-test", (payload["model"] as kotlinx.serialization.json.JsonPrimitive).content)
+        assertEquals("gpt-upstream", provider.calls.single().model)
+    }
+
+    @Test
+    fun selectsFirstModelWhoseProviderSupportsGeneration() = testApplication {
+        val chatOnly = FakeProvider().apply { imageGenerationSupported = false }
+        val imageCapable = FakeProvider(
+            ProviderMetadata(id = ProviderId("second"), displayName = "Second", category = ProviderCategory.CUSTOM),
+        ).apply { imageGenerationSupported = true }
+        val cat = ModelCatalog(
+            listOf(
+                ModelBinding(model = "chat-only", provider = "openai", upstreamModel = "chat-up"),
+                ModelBinding(model = "image-only", provider = "second", upstreamModel = "img-up"),
+            ),
+        )
+        val providers = DefaultProviderRegistry(listOf(chatOnly, imageCapable))
+        val accounts = FakeAccountStore(listOf(account(2, 0, provider = "second")))
+        application { gatewayModule(testDeps(catalog = cat, accounts = accounts, providers = providers), ServerConfig()) }
+
+        val response = client.post("/v1/images/generations") {
+            contentType(ContentType.Application.Json)
+            header("x-api-key", "sk-test")
+            setBody("""{"prompt":"猫"}""")
+        }
+
+        assertEquals(response.bodyAsText(), HttpStatusCode.OK, response.status)
+        assertEquals("img-up", imageCapable.calls.single().model)
+        assertTrue(chatOnly.calls.isEmpty())
+    }
+
+    @Test
+    fun returns503WhenNoImageCapableModelExists() = testApplication {
+        val provider = FakeProvider().apply { imageGenerationSupported = false }
+        application { gatewayModule(testDeps(provider = provider), ServerConfig()) }
+
+        val response = client.post("/v1/images/generations") {
+            contentType(ContentType.Application.Json)
+            header("x-api-key", "sk-test")
+            setBody("""{"prompt":"猫"}""")
+        }
+
+        assertEquals(HttpStatusCode.ServiceUnavailable, response.status)
+        assertTrue(response.bodyAsText().contains("没有可用的图片生成模型"))
+    }
+
+    @Test
+    fun autoSelectRespectsKeyModelScope() = testApplication {
+        val provider = FakeProvider()
+        val keys = listOf(ApiKeyRecord(id = 1, name = "限定", key = "sk-test", scopeModels = listOf("other-model")))
+        application { gatewayModule(testDeps(provider = provider, keys = keys), ServerConfig()) }
+
+        val response = client.post("/v1/images/generations") {
+            contentType(ContentType.Application.Json)
+            header("x-api-key", "sk-test")
+            setBody("""{"prompt":"猫"}""")
+        }
+
+        assertEquals(HttpStatusCode.ServiceUnavailable, response.status)
+        assertTrue(response.bodyAsText().contains("没有可用的图片生成模型"))
     }
 }

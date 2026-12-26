@@ -23,8 +23,8 @@ import kotlinx.serialization.json.JsonPrimitive
  * 只做非流式生成：校验 → 解析模型 → [PassthroughForwarder] 选号透传上游原始响应体
  * （`data[].b64_json` 或 `data[].url` 由上游决定，网关不改写）。
  *
- * 与桌面版的已知差异：桌面版在缺省 `model` 时会从模型目录里挑一个「支持图片能力」的模型，
- * Android 的模型绑定还没有能力标记，因此这里要求显式传 `model`。
+ * 缺省 `model` 时按 [selectImageModel] 从模型目录里挑一个「适配器支持生成」的模型（对齐源
+ * `resolve_model` 的行为；Android 的模型绑定没有 provider 清单里的图片能力标记，用适配器能力代替）。
  * `/v1/images/edits` 由 [ImageEditEndpoints] 处理；源项目网关路由表没有 `/v1/images/variations`，本版不登记。
  */
 class ImageGenerationEndpoints(private val deps: GatewayDeps, private val config: ServerConfig) {
@@ -46,9 +46,14 @@ class ImageGenerationEndpoints(private val deps: GatewayDeps, private val config
 
             val parsed = parseJsonBody(call.receiveBodyText(config.maxBodyBytes))
             if (parsed !is JsonObject) throw GatewayError.badRequest("请求体必须是 JSON 对象")
-            val payload = validate(parsed)
+            var payload = validate(parsed)
 
-            val resolved = deps.catalogProvider.current().resolve(payload.str("model"))
+            val requested = payload.str("model").orEmpty()
+            val modelName = requested.ifEmpty {
+                selectImageModel(deps, ImageModelOperation.Generate, authContext.scopeModels)
+            }
+            if (modelName != requested) payload = payload.copyWith("model", JsonPrimitive(modelName))
+            val resolved = deps.catalogProvider.current().resolve(modelName)
             checkModelScope(resolved.model, authContext.scopeModels)?.let { throw it }
             model = resolved.model
 
@@ -99,7 +104,6 @@ class ImageGenerationEndpoints(private val deps: GatewayDeps, private val config
             throw GatewayError.badRequest("model 必须是字符串")
         }
         val normalizedModel = (model as? JsonPrimitive)?.content?.trim().orEmpty()
-        if (normalizedModel.isEmpty()) throw GatewayError.badRequest("model 必须是非空字符串")
 
         val n = payload["n"]?.takeIf { it !is JsonNull }?.let { (it as? JsonPrimitive)?.content?.toIntOrNull() } ?: 1
         if (n !in 1..10) throw GatewayError.badRequest("n 必须是 1 到 10 之间的整数")

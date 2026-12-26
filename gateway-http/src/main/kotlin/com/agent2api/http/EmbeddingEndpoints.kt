@@ -16,6 +16,8 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 /**
  * OpenAI Embeddings 入口（源 `api/embeddings.rs`）：`POST /v1/embeddings`。
@@ -190,6 +192,113 @@ class EmbeddingEndpoints(private val deps: GatewayDeps, private val config: Serv
     }
 
     private fun JsonElement.intOrNull(): Int? = (this as? JsonPrimitive)?.content?.toIntOrNull()
+
+    // ───────────────────────── Ollama 嵌入入口（Android 额外兼容） ─────────────────────────
+
+    /** Ollama `POST /api/embed`：批量嵌入，响应 `{model, embeddings:[[...]], prompt_eval_count}`。 */
+    suspend fun ollamaEmbed(call: ApplicationCall) {
+        ollamaEmbedding(call, legacy = false)
+    }
+
+    /** Ollama 旧版 `POST /api/embeddings`：单条 `prompt`，响应 `{model, embedding:[...]}`。 */
+    suspend fun ollamaEmbeddings(call: ApplicationCall) {
+        ollamaEmbedding(call, legacy = true)
+    }
+
+    private suspend fun ollamaEmbedding(call: ApplicationCall, legacy: Boolean) {
+        call.applyCors()
+        val startedAt = deps.clock()
+        val tracker = AttemptTracker()
+        var requestId = ""
+        var model = ""
+        var auth: AuthContext? = null
+
+        try {
+            val authContext = call.authenticate(deps).also { auth = it }
+            requestId = call.resolveRequestId(deps)
+            call.response.header(ServerConfig.REQUEST_ID_HEADER, requestId)
+
+            val parsed = parseJsonBody(call.receiveBodyText(config.maxBodyBytes))
+            if (parsed !is JsonObject) throw GatewayError.badRequest("请求体必须是 JSON 对象")
+            val payload = ollamaEmbedToOpenAi(parsed, legacy)
+            validate(payload)
+
+            val resolved = deps.catalogProvider.current().resolve(payload.str("model"))
+            checkModelScope(resolved.model, authContext.scopeModels)?.let { throw it }
+            model = resolved.model
+
+            val body = forwarder.forward(
+                payload = payload,
+                resolved = resolved,
+                requestId = requestId,
+                nowMs = startedAt,
+                tracker = tracker,
+                label = "嵌入（Ollama）",
+                supports = { adapter, providerConfig -> adapter.supportsEmbeddings(providerConfig) },
+                send = { adapter, ctx, p -> adapter.embeddings(EmbeddingsRequest(p, ctx.upstreamModel), ctx) },
+            )
+            val vectors = embeddingVectors(body)
+            val response = if (legacy) {
+                buildJsonObject {
+                    put("model", model)
+                    put("embedding", vectors.firstOrNull() ?: JsonArray(emptyList()))
+                }
+            } else {
+                buildJsonObject {
+                    put("model", model)
+                    put("embeddings", JsonArray(vectors))
+                    body.obj("usage")?.int("prompt_tokens")?.let { put("prompt_eval_count", it) }
+                }
+            }
+            call.respondJson(200, response)
+            record(requestId, startedAt, model, tracker, true, 200, body, null, auth)
+        } catch (error: GatewayError) {
+            record(requestId, startedAt, model, tracker, false, error.safeStatus, null, error, auth)
+            call.respondGatewayError(error)
+        } catch (cancelled: CancellationException) {
+            record(requestId, startedAt, model, tracker, false, 499, null, null, auth)
+            throw cancelled
+        } catch (unexpected: Exception) {
+            val error = GatewayError(500, "网关内部错误：${unexpected.message ?: unexpected.javaClass.simpleName}")
+            record(requestId, startedAt, model, tracker, false, 500, null, error, auth)
+            call.respondGatewayError(error)
+        }
+    }
+
+    /** Ollama 嵌入请求 → OpenAI `/v1/embeddings` 请求体；`model` / `prompt` / `input` / `dimensions` 规则在此校验。 */
+    internal fun ollamaEmbedToOpenAi(req: JsonObject, legacy: Boolean): JsonObject {
+        val model = req.str("model")?.trim().orEmpty()
+        if (model.isEmpty()) throw GatewayError.badRequest("model 必须是非空字符串")
+        if (legacy) {
+            val prompt = req.str("prompt")
+            if (prompt.isNullOrEmpty()) throw GatewayError.badRequest("prompt 必须是非空字符串")
+            return buildJsonObject {
+                put("model", model)
+                put("input", prompt)
+            }
+        }
+        val input = req["input"]
+        if (input == null || input is JsonNull) {
+            throw GatewayError.badRequest("input 必须是非空字符串、多模态对象或非空数组")
+        }
+        return buildJsonObject {
+            put("model", model)
+            put("input", input)
+            req["dimensions"]?.takeIf { it !is JsonNull }?.let { put("dimensions", it) }
+        }
+    }
+
+    /** 上游 OpenAI 嵌入响应 `data[].embedding` → 按 `index` 排序后的浮点数组列表。 */
+    private fun embeddingVectors(body: JsonObject): List<JsonElement> {
+        val data = body["data"] as? JsonArray ?: throw GatewayError(502, "上游嵌入响应缺少 data 数组")
+        val ordered = data.mapIndexed { position, element -> position to element }
+            .sortedBy { (position, element) -> (element as? JsonObject)?.int("index") ?: position }
+        return ordered.map { (position, element) ->
+            val vector = (element as? JsonObject)?.get("embedding")
+            if (vector !is JsonArray) throw GatewayError(502, "上游嵌入响应第 $position 项不是浮点数组")
+            vector
+        }
+    }
 
     companion object {
         const val MAX_MODEL_CHARS = 256

@@ -187,6 +187,119 @@ class OllamaEndpoints(private val deps: GatewayDeps, private val config: ServerC
         }
     }
 
+    /**
+     * `POST /api/generate`：Ollama 单轮补全接口（`stream` 缺省同样是 true）。
+     * 请求转成「system? + user(prompt, images?)」的 OpenAI Chat 口径后走主转发链路，
+     * 响应再翻译回 Ollama generate 形状（`response` 字段，而非 `message`）。
+     */
+    suspend fun generate(call: ApplicationCall) {
+        call.applyCors()
+        val startedAt = deps.clock()
+        val tracker = AttemptTracker()
+        var requestId = ""
+        var model = ""
+        var stream = true
+        var auth: AuthContext? = null
+
+        try {
+            val authContext = call.authenticate(deps).also { auth = it }
+            requestId = call.resolveRequestId(deps)
+            call.response.header(ServerConfig.REQUEST_ID_HEADER, requestId)
+
+            val parsed = parseJsonBody(call.receiveBodyText(config.maxBodyBytes))
+            if (parsed !is JsonObject) throw GatewayError.badRequest("请求体必须是 JSON 对象")
+            stream = (parsed["stream"] as? JsonPrimitive)?.content?.toBooleanStrictOrNull() ?: true
+            if ((parsed["prompt"] as? JsonPrimitive)?.content?.isBlank() != false) {
+                throw GatewayError.badRequest("prompt is required")
+            }
+
+            val body = ProtocolTranslator.validateChatBody(ollamaGenerateToChat(parsed, stream))
+            val resolved = deps.catalogProvider.current().resolve(body.str("model"))
+            ProtocolTranslator.checkModelLength(resolved.model)
+            checkModelScope(resolved.model, authContext.scopeModels)?.let { throw it }
+            model = resolved.model
+
+            val outcome = pipeline.forward(
+                request = ChatRequest(payload = body, model = resolved.model, stream = stream),
+                resolved = resolved,
+                requestId = requestId,
+                nowMs = startedAt,
+                tracker = tracker,
+            )
+
+            when (outcome) {
+                is ChatOutcome.NonStream -> {
+                    call.respondJson(200, ollamaGenerateResponse(outcome.model, outcome.response))
+                    record(requestId, startedAt, model, stream, tracker, true, 200, outcome.response.usage, null, auth)
+                }
+
+                is ChatOutcome.Stream -> call.respondGenerateNdjson(outcome, requestId, startedAt, tracker, model, auth)
+            }
+        } catch (error: GatewayError) {
+            record(requestId, startedAt, model, stream, tracker, false, error.safeStatus, null, error, auth)
+            call.respondGatewayError(error)
+        } catch (cancelled: CancellationException) {
+            record(requestId, startedAt, model, stream, tracker, false, 499, null, null, auth)
+            throw cancelled
+        } catch (unexpected: Exception) {
+            val error = GatewayError(500, "网关内部错误：${unexpected.message ?: unexpected.javaClass.simpleName}")
+            record(requestId, startedAt, model, stream, tracker, false, 500, null, error, auth)
+            call.respondGatewayError(error)
+        }
+    }
+
+    /** 流式：把 provider chunk 流写成 generate 形状的 NDJSON（`response` / `thinking` 字段）。 */
+    private suspend fun ApplicationCall.respondGenerateNdjson(
+        outcome: ChatOutcome.Stream,
+        requestId: String,
+        startedAt: Long,
+        tracker: AttemptTracker,
+        model: String,
+        auth: AuthContext?,
+    ) {
+        response.header("cache-control", "no-cache")
+        response.header("connection", "keep-alive")
+        respondBytesWriter(contentType = NDJSON_CONTENT_TYPE) {
+            var usage: ProviderUsage? = null
+            var failure: GatewayError? = null
+            var finishReason: String? = null
+            try {
+                outcome.chunks.collect { chunk ->
+                    when (chunk) {
+                        is ProviderChunk.Usage -> usage = mergeUsage(usage, chunk)
+                        is ProviderChunk.Finish -> finishReason = chunk.reason
+                        is ProviderChunk.ToolCallDelta -> Unit
+                        is ProviderChunk.Text -> if (chunk.text.isNotEmpty()) writeLine(generateNdjsonFrame(model, response = chunk.text))
+                        is ProviderChunk.Reasoning -> if (chunk.text.isNotEmpty()) writeLine(generateNdjsonFrame(model, thinking = chunk.text))
+                    }
+                }
+                writeLine(
+                    generateNdjsonFrame(
+                        model = model,
+                        done = true,
+                        doneReason = finishReason ?: "stop",
+                        promptTokens = usage?.promptTokens,
+                        completionTokens = usage?.completionTokens,
+                    ),
+                )
+            } catch (interrupted: Throwable) {
+                if (interrupted is CancellationException) throw interrupted
+                failure = GatewayError(500, "上游流式传输中断：${interrupted.message ?: interrupted.javaClass.simpleName}")
+                runCatching { writeLine(generateNdjsonFrame(model, done = true, doneReason = "error", errorMessage = failure!!.message)) }
+            } finally {
+                val error = failure
+                record(
+                    requestId, startedAt, model, stream = true, tracker,
+                    success = error == null,
+                    status = if (error == null) 200 else 500,
+                    usage = usage,
+                    error = error,
+                    auth = auth,
+                )
+            }
+        }
+    }
+
     /** 流式：把 provider chunk 流写成 NDJSON（每行一个 Ollama 帧）。 */
     private suspend fun ApplicationCall.respondNdjson(
         outcome: ChatOutcome.Stream,
@@ -276,6 +389,67 @@ class OllamaEndpoints(private val deps: GatewayDeps, private val config: ServerC
         }
     }
 
+    /** Ollama generate 请求体 → OpenAI Chat 请求体（`prompt` + `system` + `images` → messages）。 */
+    fun ollamaGenerateToChat(req: JsonObject, stream: Boolean): JsonObject = buildJsonObject {
+        req.str("model")?.let { put("model", it) }
+        put("stream", stream)
+        if (stream) putJsonObject("stream_options") { put("include_usage", true) }
+
+        val prompt = req.str("prompt").orEmpty()
+        val images = (req["images"] as? JsonArray)
+            ?.mapNotNull { (it as? JsonPrimitive)?.content }
+            ?.filter { it.isNotBlank() }
+            .orEmpty()
+        put("messages", buildJsonArray {
+            req.str("system")?.takeIf { it.isNotEmpty() }?.let { system ->
+                add(buildJsonObject { put("role", "system"); put("content", system) })
+            }
+            add(
+                buildJsonObject {
+                    put("role", "user")
+                    if (images.isNotEmpty()) {
+                        put("content", buildJsonArray {
+                            if (prompt.isNotEmpty()) add(buildJsonObject { put("type", "text"); put("text", prompt) })
+                            images.forEach { b64 ->
+                                val url = if (b64.startsWith("data:")) b64 else "data:image/png;base64,$b64"
+                                add(
+                                    buildJsonObject {
+                                        put("type", "image_url")
+                                        putJsonObject("image_url") { put("url", url) }
+                                    },
+                                )
+                            }
+                        })
+                    } else {
+                        put("content", prompt)
+                    }
+                },
+            )
+        })
+
+        when (val format = req["format"]) {
+            is JsonPrimitive -> if (format.isString && format.content == "json") {
+                putJsonObject("response_format") { put("type", "json_object") }
+            }
+            is JsonObject -> putJsonObject("response_format") {
+                put("type", "json_schema")
+                putJsonObject("json_schema") {
+                    put("name", "response")
+                    put("schema", format)
+                }
+            }
+            else -> Unit
+        }
+
+        val options = req["options"] as? JsonObject
+        if (options != null) {
+            options["temperature"]?.let { put("temperature", it) }
+            options["top_p"]?.let { put("top_p", it) }
+            options["num_predict"]?.let { put("max_tokens", it) }
+            options["stop"]?.let { put("stop", it) }
+        }
+    }
+
     private fun convertMessage(msg: JsonObject): JsonObject = buildJsonObject {
         put("role", msg.str("role") ?: "user")
         val text = msg.str("content").orEmpty()
@@ -350,6 +524,42 @@ class OllamaEndpoints(private val deps: GatewayDeps, private val config: ServerC
         put("done_reason", response.finishReason ?: "stop")
         put("prompt_eval_count", response.usage?.promptTokens ?: 0)
         put("eval_count", response.usage?.completionTokens ?: 0)
+    }
+
+    /** 非流式 Ollama generate 响应：`response` 为正文，`thinking` 为思考内容。 */
+    fun ollamaGenerateResponse(model: String, response: ProviderResponse): JsonObject = buildJsonObject {
+        put("model", model)
+        put("created_at", timestamp(deps.clock()))
+        put("response", response.content ?: "")
+        response.reasoning?.takeIf { it.isNotEmpty() }?.let { put("thinking", it) }
+        put("done", true)
+        put("done_reason", response.finishReason ?: "stop")
+        put("prompt_eval_count", response.usage?.promptTokens ?: 0)
+        put("eval_count", response.usage?.completionTokens ?: 0)
+    }
+
+    private fun generateNdjsonFrame(
+        model: String,
+        response: String? = null,
+        thinking: String? = null,
+        done: Boolean = false,
+        doneReason: String? = null,
+        promptTokens: Int? = null,
+        completionTokens: Int? = null,
+        errorMessage: String? = null,
+    ): String {
+        val frame = buildJsonObject {
+            put("model", model)
+            put("created_at", timestamp(deps.clock()))
+            put("response", response ?: "")
+            thinking?.let { put("thinking", it) }
+            put("done", done)
+            doneReason?.let { put("done_reason", it) }
+            promptTokens?.let { put("prompt_eval_count", it) }
+            completionTokens?.let { put("eval_count", it) }
+            errorMessage?.let { put("error", it) }
+        }
+        return frame.toString() + "\n"
     }
 
     private fun ndjsonFrame(
