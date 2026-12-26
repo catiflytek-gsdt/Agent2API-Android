@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 报表导出：应用专属外部目录，导出后通过 FileProvider 分享。 -->
+    <external-files-path
+        name="exports"
+        path="exports/" />
+</paths>
